@@ -84,6 +84,34 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
     return text, images
 
 
+def config_options(ctl: control.Controller) -> list[dict[str, Any]]:
+    """The ACP session config options: model (from the connection's saved list or the service's /models) and the
+    reasoning efforts that model takes. A pending choice made while a turn runs is shown as the current value."""
+    from freehand import ui
+    cfg = ctl.agent.cfg
+    pending = getattr(ctl, "pending", {}) or {}
+    model = str(pending.get("model") or cfg.get("model") or "")
+    effort = str(pending.get("reasoning_effort") or cfg.get("reasoning_effort") or "")
+    try:
+        models = [m for m in ui.offered_models(cfg) if isinstance(m, str) and m]
+    except Exception:  # noqa: BLE001  (offline, no key or no model endpoint: the current model is still selectable)
+        models = []
+    if model and model not in models:
+        models.insert(0, model)
+    options: list[dict[str, Any]] = []
+    if models:
+        options.append({"id": "model", "name": "Model", "category": "model", "type": "select",
+                        "currentValue": model, "options": [{"value": m, "name": m} for m in models]})
+    offered = session.model_efforts(cfg, model)
+    if offered:
+        if effort and effort not in offered:
+            effort = str(session.fit_effort(effort, offered))
+        options.append({"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level",
+                        "type": "select", "currentValue": effort,
+                        "options": [{"value": e, "name": ui.effort_label(e, offered)} for e in offered]})
+    return options
+
+
 class Conversation:
     def __init__(self, ctl: control.Controller, broker: acp_mcp.Broker, write: Callable[[dict], None]):
         self.ctl, self.broker, self.write = ctl, broker, write
@@ -188,6 +216,19 @@ class Conversation:
 
         self.finished = threading.Thread(target=wait, name="freehand-acp-prompt", daemon=True)
         self.finished.start()
+
+    def configure(self, config_id: str, value: Any) -> dict[str, Any]:
+        if config_id not in ("model", "reasoning_effort"):
+            raise RpcError(-32602, "Unknown config option.")
+        if not isinstance(value, str) or not value or "\x00" in value:
+            raise RpcError(-32602, "value must be a nonempty string.")
+        try:
+            self.ctl.configure(config_id, value)
+        except control.ControlError as exc:
+            raise RpcError(-32602, str(exc)) from None
+        options = config_options(self.ctl)
+        self.update(sessionUpdate="config_option_update", configOptions=options)
+        return {"configOptions": options}
 
     def cancel(self) -> None:
         with self.lock:
@@ -300,7 +341,7 @@ class Server:
             raise RpcError(-32600, "Initialize the connection first.")
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
-        if method not in ("session/prompt", "session/cancel"):
+        if method not in ("session/prompt", "session/cancel", "session/set_config_option"):
             raise RpcError(-32601, "Method not found")
         sid = string(params, "sessionId")
         conv = self.sessions.get(sid)
@@ -308,6 +349,8 @@ class Server:
             raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
         if method == "session/cancel":
             conv.cancel()
+        elif method == "session/set_config_option":
+            return conv.configure(string(params, "configId"), params.get("value"))
         else:
             conv.prompt(rid, params.get("prompt"), self.finish)
         return {}
@@ -353,6 +396,7 @@ class Server:
                                    + (mcp.note(names, session.own_command() + " mcp") if names else "No MCP servers.")
                                    + "\n</context>")
             conv = Conversation(ctl, broker, self.write)
+            options = config_options(ctl)
             if load:
                 conv.replay()
             self.sessions[directory.name] = conv
@@ -362,7 +406,7 @@ class Server:
                 ctl.suggestions.cancel()
             broker.close()
             raise
-        return {} if load else {"sessionId": directory.name}
+        return {"configOptions": options} if load else {"sessionId": directory.name, "configOptions": options}
 
     def close(self) -> None:
         for conv in self.sessions.values():

@@ -81,7 +81,12 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 ## Supported protocol surface
 
 - `initialize`: negotiates protocol version 1 and declares only implemented capabilities.
-- `session/new`: creates a normal Freehand session in an existing absolute `cwd`.
+- `session/new`: creates a normal Freehand session in an existing absolute `cwd`. The result includes
+  `configOptions` for the model (the connection's saved model list, else the service's `/models`, plus the current
+  model) and the reasoning efforts that model takes.
+- `session/set_config_option`: switches the session's `model` or `reasoning_effort`, as `/model` and `/effort` do;
+  the result carries the updated `configOptions` and a `config_option_update` session update is sent. A change made
+  while a turn is running is applied when that turn ends.
 - `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
   and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
   A retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.
@@ -100,7 +105,7 @@ silently turned into a steering message. One ACP process owns each session's cli
 the connection cancels active turns and releases its MCP resources; saved history remains on disk.
 
 There is no session-list/fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
-permission-request mechanism. Commands run locally via Freehand's existing bash tool. A client must retain the
+permission-request mechanism. Model and reasoning effort are exposed through `configOptions`, not `modes`. Commands run locally via Freehand's existing bash tool. A client must retain the
 returned ID to load a session; `freehand sessions --all` also lists the locally saved IDs.
 
 ## Session MCP

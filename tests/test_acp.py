@@ -298,7 +298,8 @@ def test_load_replays_a_history_longer_than_the_output_queue(peers, tmp_path):
             f.write(json.dumps({"kind": "assistant", "text": f"answer {n}"}) + "\n")
     resumed = peers()
     resumed.initialize()
-    assert resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}) == {}
+    loaded = resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+    assert {o["id"] for o in loaded["configOptions"]} == {"model", "reasoning_effort"}
     asked = [u["content"]["text"] for u in updates(resumed, "user_message_chunk")]
     answered = [u["content"]["text"] for u in updates(resumed, "agent_message_chunk")]
     assert asked == [f"question {n}" for n in range(turns)]
@@ -549,3 +550,45 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+def test_session_config_options_switch_model_and_effort(peers, tmp_path):
+    srv = FakeResponses([[say("Switched")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        opened = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        sid = opened["sessionId"]
+        options = {o["id"]: o for o in opened["configOptions"]}
+        assert options["model"]["category"] == "model"
+        assert options["model"]["currentValue"] == "offline"
+        assert [o["value"] for o in options["model"]["options"]] == ["offline"]
+        efforts = [o["value"] for o in options["reasoning_effort"]["options"]]
+        assert "low" in efforts and "high" in efforts
+        assert options["reasoning_effort"]["currentValue"] in efforts
+
+        reply = peer.request("session/set_config_option",
+                             {"sessionId": sid, "configId": "reasoning_effort", "value": "low"})
+        assert {o["id"]: o["currentValue"] for o in reply["configOptions"]}["reasoning_effort"] == "low"
+        assert updates(peer, "config_option_update")[-1]["configOptions"] == reply["configOptions"]
+        assert json.loads((session.sessions_dir() / sid / "config.json").read_text())["reasoning_effort"] == "low"
+
+        for params in ({"sessionId": sid, "configId": "reasoning_effort", "value": "warp"},
+                       {"sessionId": sid, "configId": "nope", "value": "x"},
+                       {"sessionId": sid, "configId": "model", "value": ""}):
+            error = peer.response(peer.send("session/set_config_option", params))["error"]
+            assert error["code"] == -32602
+
+        reply = peer.request("session/set_config_option",
+                             {"sessionId": sid, "configId": "model", "value": "offline-2"})
+        assert {o["id"]: o["currentValue"] for o in reply["configOptions"]}["model"] == "offline-2"
+        assert peer.response(peer.prompt(sid, "hi"))["result"]["stopReason"] == "end_turn"
+        assert srv.requests[-1]["model"] == "offline-2"
+        peer.close()
+
+        resumed = peers()
+        resumed.initialize()
+        loaded = resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert {o["id"]: o["currentValue"] for o in loaded["configOptions"]}["model"] == "offline-2"
+    finally:
+        srv.close()
