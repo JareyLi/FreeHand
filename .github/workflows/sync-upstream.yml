@@ -12,6 +12,7 @@ concurrency:
 
 permissions:
   contents: write
+  issues: write
 
 jobs:
   sync:
@@ -44,3 +45,19 @@ jobs:
           base="$(git rev-parse origin/acp-config-options)"
           git rebase upstream/main
           git push --force-with-lease="refs/heads/acp-config-options:${base}" origin HEAD:refs/heads/acp-config-options
+
+      - name: Open or update an issue when sync fails
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          title="Upstream sync failed"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          body="Automated sync with upstream failed at $(date -u +%Y-%m-%dT%H:%M:%SZ). Likely a rebase conflict between \`acp-config-options\` and upstream \`main\`. Check the run: ${run_url}"
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" --assignee "${GITHUB_REPOSITORY_OWNER}"
+          fi
