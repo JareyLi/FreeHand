@@ -138,7 +138,7 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
         peer = peers()
         peer.initialize()
         sid = peer.new(tmp_path)
-        assert peer.response(peer.prompt(sid, "write a file"))["result"] == {"stopReason": "end_turn"}
+        assert peer.response(peer.prompt(sid, "write a file"))["result"]["stopReason"] == "end_turn"
         assert (tmp_path / "result.txt").read_text() == "acp-demo"
         assert "Done ✓" in "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk"))
         starts = updates(peer, "tool_call")
@@ -175,7 +175,7 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert "error" in busy
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
-        assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
+        assert peer.response(rid)["result"]["stopReason"] == "cancelled"
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
         assert not (tmp_path / "should-not-exist").exists()
@@ -509,7 +509,7 @@ def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
         assert not srv.requests
         assert [e for e in control.history(ctl.dir) if e["type"] == "user"] == []
         ctl.worker.join(5)
-        assert ask(4, "session/prompt", prompt)["result"] == {"stopReason": "end_turn"}
+        assert ask(4, "session/prompt", prompt)["result"]["stopReason"] == "end_turn"
         assert [e["text"] for e in control.history(ctl.dir) if e["type"] == "user"] == ["never recorded"]
     finally:
         server.close()
@@ -590,5 +590,27 @@ def test_session_config_options_switch_model_and_effort(peers, tmp_path):
         resumed.initialize()
         loaded = resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
         assert {o["id"]: o["currentValue"] for o in loaded["configOptions"]}["model"] == "offline-2"
+    finally:
+        srv.close()
+
+def test_prompt_reports_usage_and_context(peers, tmp_path):
+    srv = FakeResponses([[say("Counted")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        result = peer.request("session/prompt",
+                              {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]})
+        assert result["usage"] == {"inputTokens": 100, "outputTokens": 50, "totalTokens": 1050,
+                                   "cachedReadTokens": 900, "cachedWriteTokens": 0, "thoughtTokens": 20}
+        usage_update = updates(peer, "usage_update")[-1]
+        assert usage_update["used"] == 1000
+        assert usage_update["size"] >= usage_update["used"]
+        if "cost" in usage_update:
+            assert usage_update["cost"]["currency"] == "USD"
+        second = peer.request("session/prompt",
+                              {"sessionId": sid, "prompt": [{"type": "text", "text": "again"}]})
+        assert second["usage"]["inputTokens"] == 101 and second["usage"]["cachedReadTokens"] == 900
     finally:
         srv.close()

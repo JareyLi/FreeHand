@@ -173,6 +173,35 @@ class Conversation:
                 if self.status not in ("replied", "interrupted", "error"):
                     self.text("agent_message_chunk", event.get("summary", ""))
 
+    def usage(self) -> dict[str, int]:
+        """The session's cumulative token counters, as the runtime keeps them."""
+        meta = self.ctl.agent.meta
+        return {key: int(meta.get(key) or 0) for key in
+                ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens")}
+
+    def turn_usage(self, before: dict[str, int]) -> dict[str, int] | None:
+        """This turn's usage in ACP's Usage shape, with cache reads and writes kept apart from fresh input."""
+        after = self.usage()
+        delta = {key: max(after[key] - before.get(key, 0), 0) for key in after}
+        cached, written = delta["cached_tokens"], delta["cache_write_tokens"]
+        fresh = max(delta["input_tokens"] - cached - written, 0)
+        if not (fresh or delta["output_tokens"] or cached or written or delta["reasoning_tokens"]):
+            return None
+        return {"inputTokens": fresh, "outputTokens": delta["output_tokens"],
+                "totalTokens": fresh + delta["output_tokens"] + cached + written,
+                "cachedReadTokens": cached, "cachedWriteTokens": written,
+                "thoughtTokens": delta["reasoning_tokens"]}
+
+    def report_context(self) -> None:
+        """Tell the client how full the context window is (and the session's cost so far)."""
+        meta, cfg = self.ctl.agent.meta, self.ctl.agent.cfg
+        used = int(meta.get("last_context_tokens") or 0)
+        size = int(cfg.get("context_window") or 0)
+        update: dict[str, Any] = {"sessionUpdate": "usage_update", "used": used, "size": max(size, used)}
+        if meta.get("cost_known", True) and meta.get("input_tokens"):
+            update["cost"] = {"amount": round(float(meta.get("cost_usd") or 0.0), 6), "currency": "USD"}
+        self.update(**update)
+
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
         text, images = content(blocks)
         with self.lock:
@@ -181,6 +210,7 @@ class Conversation:
             if session.credentials_problem(self.ctl.agent.cfg):
                 raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
             self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
+            before = self.usage()
         try:
             self.ctl.send(text, images)
         except Exception:
@@ -210,6 +240,11 @@ class Conversation:
                     else:
                         reply = {"error": {"code": -32603,
                                            "message": "The Freehand turn failed or reached a usage limit."}}
+                    if "result" in reply:
+                        usage = self.turn_usage(before)
+                        if usage:
+                            reply["result"]["usage"] = usage
+                        self.report_context()
                     self.active = False
                     finish(rid, reply)
                     return

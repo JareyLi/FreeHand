@@ -88,7 +88,10 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   the result carries the updated `configOptions` and a `config_option_update` session update is sent. A change made
   while a turn is running is applied when that turn ends.
 - `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
-  and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
+  and final tool status. The result reports the turn's stop reason and, when the model was called, this turn's token
+  usage (`inputTokens`, `outputTokens`, `totalTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`).
+  After a turn a `usage_update` session update reports the tokens in context, the context window size and the
+  cumulative session cost when known. Invalid or unsupported content is rejected.
   A retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.
 - `session/cancel`: stops the model request and running command, including an active session MCP request. The original
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
