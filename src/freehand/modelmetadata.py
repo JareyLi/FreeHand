@@ -103,6 +103,31 @@ def effort_levels(options: Any) -> str | None:
     return " ".join(level for level in LEVELS if level in levels)
 
 
+def model_efforts(info: Any) -> str | None:
+    """The reasoning levels a `/v1/models` entry publishes, as a Freehand levels string (`"low medium high"`),
+    `""` when the entry says reasoning cannot be set, or None when it publishes no such field."""
+    if not isinstance(info, dict):
+        return None
+    levels: set[str] = set()
+    known = False
+    for key in ("supported_reasoning_levels", "reasoning_levels"):
+        values = info.get(key)
+        if not isinstance(values, list):
+            continue
+        for value in values:
+            effort = value if isinstance(value, str) else (value.get("effort") if isinstance(value, dict) else None)
+            if isinstance(effort, str) and effort in LEVELS:
+                levels.add(effort)
+                known = True
+    if known:
+        return " ".join(level for level in LEVELS if level in levels)
+    if "reasoning_options" in info:
+        return effort_levels(info.get("reasoning_options"))
+    if info.get("reasoning") is False:
+        return ""
+    return None
+
+
 def clean_efforts(value: Any) -> dict[str, dict[str, str]]:
     if not isinstance(value, dict):
         return {}

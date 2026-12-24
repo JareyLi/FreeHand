@@ -176,3 +176,30 @@ def test_mistral_medium_35_defaults_fit_without_changing_other_services(tmp_path
     assert cfg["reasoning_effort"] == "none"
     assert session.model_efforts({**cfg, "api_base": "https://gateway.example/v1"}) == list(ui.EFFORTS)
     assert session.model_efforts({**cfg, "api_base": "https://api.cortecs.ai/v1"}) == []
+
+def test_model_list_reasoning_levels_are_cached_and_take_precedence(monkeypatch):
+    data = {"data": [
+        {"id": "m", "reasoning": True, "reasoning_levels": ["low", "medium", "high"],
+         "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}]},
+        {"id": "plain", "reasoning": False, "reasoning_levels": []},
+        {"id": "unknown"},
+    ]}
+    monkeypatch.setattr(auth, "get_json", lambda *a, **kw: data)
+    session.refresh_models("token", "http://127.0.0.1:4000/v1")
+    cfg = {"api_base": "http://127.0.0.1:4000/v1"}
+    assert session.model_efforts(cfg, "m") == ["low", "medium", "high"]
+    assert session.model_efforts(cfg, "plain") == []
+    assert session.model_efforts(cfg, "unknown") == list(ui.EFFORTS)
+
+
+def test_a_gateway_model_list_refresh_stores_the_levels_it_publishes(monkeypatch):
+    monkeypatch.setenv("GW_KEY", "gateway-test")
+    data = {"data": [{"id": "auto/demo", "context_window": 1048576, "reasoning": True,
+                      "reasoning_levels": ["low", "medium", "high"],
+                      "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}]}]}
+    monkeypatch.setattr(auth, "get_json", lambda *a, **kw: data)
+    cfg = {"provider": "openai-responses", "gateway": {"api_base": "http://127.0.0.1:3425/v1",
+                                                       "api_key_env": "GW_KEY"}}
+    assert ui._fetch_models(cfg) == ["auto/demo"]
+    assert session.model_efforts(cfg, "auto/demo") == ["low", "medium", "high"]
+    assert session.context_window("auto/demo") == 1048576

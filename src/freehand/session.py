@@ -253,7 +253,14 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
     """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
-    cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
+    cache = models_cache()
+    known = cache.get("models") if isinstance(cache.get("models"), dict) else {}
+    entry = known.get(name) if isinstance(known, dict) else None
+    if isinstance(entry, dict) and isinstance(entry.get("efforts"), str):
+        levels = modelmetadata.clean_efforts({"": {name: entry["efforts"]}}).get("", {}).get(name)
+        if levels is not None:
+            return levels.split()
+    cached = modelmetadata.clean_efforts(cache.get("efforts"))
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
     levels = list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
     if supports_persistent({**config, "model": name}):
@@ -525,12 +532,19 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
                        "visibility": "list"} for m in client.models.list(limit=1000).data]
     else:
         data = auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout)
-        models = data.get("models") or [
-            {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
-             "context_window": (m.get("context_window") or m.get("context_length") or m.get("max_model_len")
-                                or m.get("input_token_limit") or (m.get("top_provider") or {}).get("context_length"))}
-            for m in data.get("data") or [] if isinstance(m, dict)
-        ]
+
+        def entry(m: dict[str, Any]) -> dict[str, Any]:
+            item: dict[str, Any] = {
+                "slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
+                "context_window": (m.get("context_window") or m.get("context_length") or m.get("max_model_len")
+                                   or m.get("input_token_limit") or (m.get("top_provider") or {}).get("context_length")),
+            }
+            efforts = modelmetadata.model_efforts(m)
+            if efforts is not None:
+                item["efforts"] = efforts
+            return item
+
+        models = data.get("models") or [entry(m) for m in data.get("data") or [] if isinstance(m, dict)]
     with _settings_lock():
         previous = models_cache()
         known = previous.get("models") or {}               # one cache for every provider: keep the others' entries
@@ -539,7 +553,7 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
                 continue
             prev = known.get(m["slug"]) if isinstance(known.get(m["slug"]), dict) else {}
             merged = {**prev, **{k: m.get(k) for k in ("display_name", "context_window", "visibility",
-                                                       "input_modalities") if m.get(k) is not None}}
+                                                       "input_modalities", "efforts") if m.get(k) is not None}}
             known[m["slug"]] = merged
         cache = {"fetched": time.time(), "models": known}
         for key in ("efforts", "catalog_synced", "catalog_tried"):   # of the catalog, not of a service's list
