@@ -138,7 +138,7 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
         peer = peers()
         peer.initialize()
         sid = peer.new(tmp_path)
-        assert peer.response(peer.prompt(sid, "write a file"))["result"] == {"stopReason": "end_turn"}
+        assert peer.response(peer.prompt(sid, "write a file"))["result"]["stopReason"] == "end_turn"
         assert (tmp_path / "result.txt").read_text() == "acp-demo"
         assert "Done ✓" in "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk"))
         starts = updates(peer, "tool_call")
@@ -173,9 +173,9 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
         pid = int((tmp_path / "command.pid").read_text())
         os.kill(pid, 0)
         busy = peer.response(peer.prompt(sid, "must not steer"))
-        assert "error" in busy
+        assert busy["error"]["code"] == -32603
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
-        assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
+        assert peer.response(rid)["result"]["stopReason"] == "cancelled"
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
         assert not (tmp_path / "should-not-exist").exists()
@@ -298,7 +298,8 @@ def test_load_replays_a_history_longer_than_the_output_queue(peers, tmp_path):
             f.write(json.dumps({"kind": "assistant", "text": f"answer {n}"}) + "\n")
     resumed = peers()
     resumed.initialize()
-    assert resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}) == {}
+    loaded = resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+    assert {o["id"] for o in loaded["configOptions"]} == {"model", "reasoning_effort"}
     asked = [u["content"]["text"] for u in updates(resumed, "user_message_chunk")]
     answered = [u["content"]["text"] for u in updates(resumed, "agent_message_chunk")]
     assert asked == [f"question {n}" for n in range(turns)]
@@ -504,11 +505,11 @@ def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
         ctl.work = taken_first
         prompt = {"sessionId": sid, "prompt": [{"type": "text", "text": "never recorded"}]}
         error = ask(3, "session/prompt", prompt)["error"]
-        assert error["code"] == -32000 and "not sent" in error["message"]
+        assert error["code"] == -32603 and "not sent" in error["message"]
         assert not srv.requests
         assert [e for e in control.history(ctl.dir) if e["type"] == "user"] == []
         ctl.worker.join(5)
-        assert ask(4, "session/prompt", prompt)["result"] == {"stopReason": "end_turn"}
+        assert ask(4, "session/prompt", prompt)["result"]["stopReason"] == "end_turn"
         assert [e["text"] for e in control.history(ctl.dir) if e["type"] == "user"] == ["never recorded"]
     finally:
         server.close()
@@ -549,3 +550,86 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+def test_session_config_options_switch_model_and_effort(peers, tmp_path):
+    srv = FakeResponses([[say("Switched")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        opened = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        sid = opened["sessionId"]
+        options = {o["id"]: o for o in opened["configOptions"]}
+        assert options["model"]["category"] == "model"
+        assert options["model"]["currentValue"] == "offline"
+        assert [o["value"] for o in options["model"]["options"]] == ["offline"]
+        efforts = [o["value"] for o in options["reasoning_effort"]["options"]]
+        assert "low" in efforts and "high" in efforts
+        assert options["reasoning_effort"]["currentValue"] in efforts
+
+        reply = peer.request("session/set_config_option",
+                             {"sessionId": sid, "configId": "reasoning_effort", "value": "low"})
+        assert {o["id"]: o["currentValue"] for o in reply["configOptions"]}["reasoning_effort"] == "low"
+        assert updates(peer, "config_option_update")[-1]["configOptions"] == reply["configOptions"]
+        assert json.loads((session.sessions_dir() / sid / "config.json").read_text())["reasoning_effort"] == "low"
+
+        for params in ({"sessionId": sid, "configId": "reasoning_effort", "value": "warp"},
+                       {"sessionId": sid, "configId": "nope", "value": "x"},
+                       {"sessionId": sid, "configId": "model", "value": ""}):
+            error = peer.response(peer.send("session/set_config_option", params))["error"]
+            assert error["code"] == -32602
+
+        reply = peer.request("session/set_config_option",
+                             {"sessionId": sid, "configId": "model", "value": "offline-2"})
+        assert {o["id"]: o["currentValue"] for o in reply["configOptions"]}["model"] == "offline-2"
+        assert peer.response(peer.prompt(sid, "hi"))["result"]["stopReason"] == "end_turn"
+        assert srv.requests[-1]["model"] == "offline-2"
+        peer.close()
+
+        resumed = peers()
+        resumed.initialize()
+        loaded = resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert {o["id"]: o["currentValue"] for o in loaded["configOptions"]}["model"] == "offline-2"
+    finally:
+        srv.close()
+
+def test_prompt_reports_usage_and_context(peers, tmp_path):
+    srv = FakeResponses([[say("Counted")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        result = peer.request("session/prompt",
+                              {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]})
+        assert result["usage"] == {"inputTokens": 100, "outputTokens": 50, "totalTokens": 1050,
+                                   "cachedReadTokens": 900, "cachedWriteTokens": 0, "thoughtTokens": 20}
+        usage_update = updates(peer, "usage_update")[-1]
+        assert usage_update["used"] == 1000
+        assert usage_update["size"] >= usage_update["used"]
+        if "cost" in usage_update:
+            assert usage_update["cost"]["currency"] == "USD"
+        second = peer.request("session/prompt",
+                              {"sessionId": sid, "prompt": [{"type": "text", "text": "again"}]})
+        assert second["usage"]["inputTokens"] == 101 and second["usage"]["cachedReadTokens"] == 900
+    finally:
+        srv.close()
+
+
+def test_a_prompt_sent_while_a_cancel_is_unwinding_is_accepted(peers, tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="sleep 20")], [say("After cancel")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        first = peer.prompt(sid, "long command")
+        peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        second = peer.prompt(sid, "after stop")
+        assert peer.response(first)["result"]["stopReason"] == "cancelled"
+        assert peer.response(second)["result"]["stopReason"] == "end_turn"
+        assert any(u.get("content", {}).get("text") == "After cancel"
+                   for u in updates(peer, "agent_message_chunk"))
+    finally:
+        srv.close()

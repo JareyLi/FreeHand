@@ -18,7 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
 
-from freehand import modelmetadata, rewinds, safepath
+from freehand import modelmetadata, provider_efforts, rewinds, safepath
 from freehand.runtime import auth, imagefiles, osutil, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model, supports_persistent
 
@@ -750,6 +750,7 @@ def models_cache() -> dict[str, Any]:
 def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES,
                    timeout: float = 60) -> list[dict[str, Any]]:
     """Fetch the model list with its metadata (context windows) and cache it in $FREEHAND_HOME/models.json."""
+    reported: dict[str, str] = {}
     if provider == providers.ANTHROPIC:
         with providers.anthropic_client(token, api_base, max_retries=0, timeout=timeout) as client:
             # One page is enough for discovery; iterating the SDK pager can issue unbounded requests.
@@ -757,12 +758,18 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
                        "visibility": "list"} for m in client.models.list(limit=1000).data]
     else:
         data = auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout)
-        models = data.get("models") or [
-            {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
-             "context_window": (m.get("context_window") or m.get("context_length") or m.get("max_model_len")
-                                or m.get("input_token_limit") or (m.get("top_provider") or {}).get("context_length"))}
-            for m in data.get("data") or [] if isinstance(m, dict)
-        ]
+
+        def entry(m: dict[str, Any]) -> dict[str, Any]:
+            item = {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
+                    "context_window": (m.get("context_window") or m.get("context_length") or m.get("max_model_len")
+                                       or m.get("input_token_limit")
+                                       or (m.get("top_provider") or {}).get("context_length"))}
+            levels = provider_efforts.levels(m)
+            if levels is not None and isinstance(m.get("id"), str) and m["id"]:
+                reported[m["id"]] = levels
+            return item
+
+        models = data.get("models") or [entry(m) for m in data.get("data") or [] if isinstance(m, dict)]
     with _settings_lock():
         previous = _read_models(auth.home() / "models.json")
         known = previous.get("models") or {}               # one cache for every provider: keep the others' entries
@@ -773,8 +780,18 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
             merged = {**prev, **{k: m.get(k) for k in ("display_name", "context_window", "visibility",
                                                        "input_modalities") if m.get(k) is not None}}
             known[m["slug"]] = merged
+        provider = previous.get("provider_efforts")
+        provider = dict(provider) if isinstance(provider, dict) else {}
+        host = provider_efforts.service(api_base)
+        if host and reported:
+            provider[host] = {**(provider.get(host) or {}), **reported}
+        efforts = provider_efforts.merge(previous.get("efforts") or {}, provider)
         cache = {"fetched": time.time(), "models": known}
-        for key in ("efforts", "catalog_synced", "catalog_tried"):   # of the catalog, not of a service's list
+        if efforts:
+            cache["efforts"] = efforts
+        if provider:
+            cache["provider_efforts"] = provider
+        for key in ("catalog_synced", "catalog_tried"):   # of the catalog, not of a service's list
             if previous.get(key):
                 cache[key] = previous[key]
         _atomic_write_json(auth.home() / "models.json", cache)
@@ -853,8 +870,12 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
             known[slug] = {**prev, **entry}
         # "fetched" is when a service last listed its models: the catalog does not stand in for that list.
         kept = {"fetched": cache["fetched"]} if cache.get("fetched") else {}
-        _atomic_write_json(auth.home() / "models.json", {**kept, "catalog_synced": time.time(), "models": known,
-                                                          "efforts": efforts or cache.get("efforts") or {}})
+        provider = cache.get("provider_efforts") if isinstance(cache.get("provider_efforts"), dict) else {}
+        merged_efforts = provider_efforts.merge(efforts or cache.get("efforts") or {}, provider)
+        saved = {**kept, "catalog_synced": time.time(), "models": known, "efforts": merged_efforts}
+        if provider:
+            saved["provider_efforts"] = provider
+        _atomic_write_json(auth.home() / "models.json", saved)
     return len(updates)
 
 
